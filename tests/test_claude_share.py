@@ -40,6 +40,9 @@ class SandboxTestCase(unittest.TestCase):
         self.cs.BACKUP_DIR = self.cs.STATE_DIR / "backups"
         self.cs.LOG_FILE = self.cs.STATE_DIR / "sync.log"
         self.cs.QUOTA_CACHE = self.cs.STATE_DIR / "quotas.json"
+        self.cs.USAGE_FILE = self.cs.STATE_DIR / "usage.json"
+        self.cs.CLAUDE_SETTINGS = self.root / "dot-claude" / "settings.json"
+        self.cs.CLAUDE_CLI_CONFIG = self.root / "dot-claude.json"
         self.cs.LOCK_FILE = self.cs.STATE_DIR / "lock"
         self.cs.LEGACY_SWAP_DESKTOP_DIR = self.root / "no-legacy"
         self.cs.DESKTOP_DIR.mkdir(parents=True)
@@ -227,46 +230,97 @@ class QuotaTests(SandboxTestCase):
     def test_usage_window(self):
         self.assertIsNone(self.cs.usage_window(None))
         self.assertIsNone(self.cs.usage_window({"pct": None}))
-        window = self.cs.usage_window({"pct": 70.0, "resetsAt": "2026-12-08T10:00:00.455192+00:00"})
-        self.assertEqual(window["leftPct"], 30.0)
-        self.assertEqual(self.cs.usage_window({"pct": 120})["leftPct"], 0.0)
+        window = self.cs.usage_window({"pct": 70.0, "resetsAt": "2026-12-08T10:00:00Z"})
+        self.assertEqual(window, {"usedPct": 70.0, "resetsAt": self.cs.parse_iso_timestamp("2026-12-08T10:00:00Z")})
 
-    def test_failed_refresh_keeps_last_good_numbers(self):
-        good = {"source": "claude-swap", "error": None, "accounts": {"aaaa": [{"organization": "Org"}]}}
-        with mock.patch.object(self.cs, "fetch_quotas", return_value=good), mock.patch("builtins.print"):
-            self.cs.command_quotas(argparse.Namespace(refresh=True, json=True))
-        fetched_at = json.loads(self.cs.QUOTA_CACHE.read_text())["fetchedAt"]
+    def test_window_left_clamps_and_treats_passed_reset_as_full(self):
+        now = 1000.0
+        self.assertIsNone(self.cs.window_left(None, now))
+        self.assertEqual(self.cs.window_left({"usedPct": 120, "resetsAt": 2000}, now)["leftPct"], 0.0)
+        self.assertEqual(self.cs.window_left({"usedPct": 90, "resetsAt": 500}, now),
+                         {"leftPct": 100.0, "resetsAt": None, "hasReset": True})
 
-        failed = {"source": "claude-swap", "error": "boom", "accounts": None}
-        with mock.patch.object(self.cs, "fetch_quotas", return_value=failed), mock.patch("builtins.print"):
-            self.cs.command_quotas(argparse.Namespace(refresh=True, json=True))
-        cache = json.loads(self.cs.QUOTA_CACHE.read_text())
-        self.assertEqual(cache["accounts"], good["accounts"])
-        self.assertEqual(cache["fetchedAt"], fetched_at)
-        self.assertEqual(cache["error"], "boom")
+    def swap_run(self, stdout):
+        return mock.patch.object(self.cs.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=stdout, stderr=""))
 
-    def test_fetch_quotas_maps_orgs_to_desktop_accounts(self):
-        self.folder("desk-1", "org-1")
-        swap_output = "update available\n" + json.dumps({"accounts": [
+    def test_swap_output_is_read_per_organization(self):
+        output = "update available\n" + json.dumps({"accounts": [
             {"organizationUuid": "org-1", "organizationName": "Team", "plan": {"label": "Team"},
-             "usage": {"fiveHour": {"pct": 10}, "sevenDay": {"pct": 50, "resetsAt": "2026-12-08T10:00:00Z"}}},
-            {"organizationUuid": "org-unknown", "usage": None},
+             "usage": {"fiveHour": {"pct": 10}, "sevenDay": {"pct": 50}}},
+            {"usage": None},
         ]})
-        completed = mock.Mock(returncode=0, stdout=swap_output, stderr="")
-        with mock.patch.object(self.cs.shutil, "which", return_value="/bin/claude-swap"), \
-                mock.patch.object(self.cs.subprocess, "run", return_value=completed):
-            quotas = self.cs.fetch_quotas()
-        self.assertEqual(list(quotas["accounts"]), ["desk-1"])
-        entry = quotas["accounts"]["desk-1"][0]
-        self.assertEqual((entry["fiveHour"]["leftPct"], entry["sevenDay"]["leftPct"]), (90, 50))
+        with mock.patch.object(self.cs.shutil, "which", return_value="/bin/claude-swap"), self.swap_run(output):
+            fetched = self.cs.fetch_swap_quotas()
+        self.assertIsNone(fetched["error"])
+        self.assertEqual(list(fetched["organizations"]), ["org-1"])
+        self.assertEqual(fetched["organizations"]["org-1"]["sevenDay"]["usedPct"], 50.0)
 
-    def test_fetch_quotas_handles_garbage_and_timeouts(self):
-        with mock.patch.object(self.cs.shutil, "which", return_value="/bin/claude-swap"), \
-                mock.patch.object(self.cs.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="nope", stderr="")):
-            self.assertIsNone(self.cs.fetch_quotas()["accounts"])
-        with mock.patch.object(self.cs.shutil, "which", return_value="/bin/claude-swap"), \
-                mock.patch.object(self.cs.subprocess, "run", side_effect=self.cs.subprocess.TimeoutExpired("x", 1)):
-            self.assertIsNone(self.cs.fetch_quotas()["accounts"])
+    def test_swap_garbage_and_timeouts_are_errors(self):
+        with mock.patch.object(self.cs.shutil, "which", return_value="/bin/claude-swap"):
+            with self.swap_run("nope"):
+                self.assertTrue(self.cs.fetch_swap_quotas()["error"])
+            with mock.patch.object(self.cs.subprocess, "run", side_effect=self.cs.subprocess.TimeoutExpired("x", 1)):
+                self.assertTrue(self.cs.fetch_swap_quotas()["error"])
+        with mock.patch.object(self.cs.shutil, "which", return_value=None):
+            self.assertIsNone(self.cs.fetch_swap_quotas())
+
+    def test_failed_swap_refresh_keeps_last_good_numbers(self):
+        good = {"error": None, "organizations": {"org-1": {"fiveHour": {"usedPct": 10.0}}}, "fetchedAt": 5.0}
+        with mock.patch.object(self.cs, "fetch_swap_quotas", return_value=good):
+            self.cs.refresh_swap_cache()
+        with mock.patch.object(self.cs, "fetch_swap_quotas", return_value={"error": "boom"}):
+            self.cs.refresh_swap_cache()
+        cache = json.loads(self.cs.QUOTA_CACHE.read_text())
+        self.assertEqual((cache["organizations"], cache["fetchedAt"], cache["error"]), (good["organizations"], 5.0, "boom"))
+
+    def test_recorded_usage_is_per_account_and_org(self):
+        limits = {"five_hour": {"used_percentage": 25, "resets_at": 4102444800},
+                  "seven_day": {"used_percentage": 60, "resets_at": "2100-01-01T00:00:00Z"}}
+        self.cs.record_usage(limits, "acct-1", "org-1")
+        self.cs.record_usage({}, "acct-2", "org-2")  # no limits: nothing recorded
+        self.cs.record_usage(limits, None, "org-3")  # unknown account: nothing recorded
+        usage = self.cs.load_usage()
+        self.assertEqual(list(usage), ["acct-1"])
+        self.assertEqual(usage["acct-1"]["org-1"]["sevenDay"], {"usedPct": 60.0, "resetsAt": 4102444800.0})
+
+    def test_session_identity_prefers_desktop_environment(self):
+        self.cs.CLAUDE_CLI_CONFIG.write_text(json.dumps({"oauthAccount": {"accountUuid": "cli", "organizationUuid": "cli-org"}}))
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_ACCOUNT_UUID": "desk", "CLAUDE_CODE_ORGANIZATION_UUID": "desk-org"}):
+            self.assertEqual(self.cs.session_identity(), ("desk", "desk-org"))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self.cs.session_identity(), ("cli", "cli-org"))
+
+    def test_combined_quotas_prefers_the_newest_reading(self):
+        self.folder("acct-1", "org-1")
+        self.folder("acct-1", "org-2")
+        self.cs.USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        self.cs.USAGE_FILE.write_text(json.dumps({"acct-1": {"org-1": {
+            "fiveHour": {"usedPct": 40.0, "resetsAt": None}, "sevenDay": None, "recordedAt": 100.0}}}))
+        self.cs.QUOTA_CACHE.write_text(json.dumps({"fetchedAt": 50.0, "organizations": {
+            "org-1": {"name": "Team", "fiveHour": {"usedPct": 90.0, "resetsAt": None}},
+            "org-2": {"name": "Other", "fiveHour": None, "sevenDay": None},  # no data: hidden
+        }}))
+        entries = self.cs.combined_quotas()["accounts"]["acct-1"]
+        self.assertEqual([(e["organization"], e["source"], e["fiveHour"]["leftPct"]) for e in entries],
+                         [("Team", "claude-code", 60.0)])
+
+    def test_track_usage_keeps_and_restores_an_existing_status_line(self):
+        own = {"type": "command", "command": "my-status-line"}
+        self.cs.CLAUDE_SETTINGS.parent.mkdir(parents=True)
+        self.cs.CLAUDE_SETTINGS.write_text(json.dumps({"statusLine": own, "theme": "dark"}))
+        with mock.patch("builtins.print"):
+            self.cs.command_track_usage(argparse.Namespace(off=False))
+            self.assertTrue(self.cs.usage_tracking_enabled())
+            self.cs.command_track_usage(argparse.Namespace(off=False))  # twice must not lose the original
+            self.assertEqual(self.cs.load_state()["originalStatusLine"], own)
+            self.cs.command_track_usage(argparse.Namespace(off=True))
+        self.assertEqual(json.loads(self.cs.CLAUDE_SETTINGS.read_text()), {"statusLine": own, "theme": "dark"})
+
+    def test_track_usage_off_removes_status_line_it_added(self):
+        with mock.patch("builtins.print"):
+            self.cs.command_track_usage(argparse.Namespace(off=False))
+            self.cs.command_track_usage(argparse.Namespace(off=True))
+        self.assertEqual(json.loads(self.cs.CLAUDE_SETTINGS.read_text()), {})
 
 
 class LockTests(SandboxTestCase):

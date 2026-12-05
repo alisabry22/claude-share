@@ -40,7 +40,8 @@ This builds a universal app into `~/Applications`, starts it at login and links 
 | Account list | Click an account to switch. Claude quits and reopens signed in to it. |
 | Add Another Account… | Saves the current login, then reopens Claude signed out so you can sign in with another account. The old login is saved locally, not logged out. |
 | Rename… | Give the signed-in account a friendly name. |
-| Quota lines | 5-hour and weekly quota left per account and organization, refreshed every 2 minutes. |
+| Quota bars | 5-hour and weekly quota left per account, with a reset countdown. Accounts you aren't signed in to show their last reading. |
+| Track Usage from Claude Code | Turns on the quota recorder (see below). Off by default. |
 | Sync Sessions Now / Sync Automatically | Share Code sessions across all accounts. |
 
 **CLI:**
@@ -55,6 +56,7 @@ claude-share status              # session counts per account/org
 claude-share sync [--dry-run]    # share sessions now
 claude-share install|uninstall   # background sync on/off
 claude-share quotas [--refresh]  # 5-hour / weekly quota left per account
+claude-share track-usage [--off] # record quotas from Claude Code replies
 ```
 
 ## How it works
@@ -67,7 +69,10 @@ claude-share quotas [--refresh]  # 5-hour / weekly quota left per account
 
 **Accounts.** The desktop login is the app's `Cookies` database plus three keys in its `config.json` (`oauth:tokenCache`, `oauth:tokenCacheV2`, `lastKnownAccountUuid`). Switching quits Claude, saves the current login into `~/.claude-share/profiles/<account>/`, restores the target's, syncs sessions and reopens Claude. All other app settings are left as they are.
 
-**Quotas.** Usage comes from [`claude-swap`](https://pypi.org/project/claude-swap/) (`claude-swap list --json`), which keeps a terminal login per account and fetches usage itself. Claude Share matches those accounts to desktop accounts by organization. Any account you haven't added to `claude-swap` (`cswap add`) shows "quota unknown". Claude Share never reads the desktop app's encrypted tokens.
+**Quotas.** Claude Code passes its status-line command the account's 5-hour and weekly limits after every reply. **Track Usage from Claude Code** (or `claude-share track-usage`) sets Claude Code's status line to `claude-share record-usage`. That command saves those numbers per account and organization in `~/.claude-share/usage.json`, then prints your previous status line unchanged (or a short "5h · 7d left" line if you had none). `claude-share track-usage --off` puts your old status line back.
+- An account's numbers appear after its first Claude Code reply with tracking on, and update with each reply.
+- If [`claude-swap`](https://pypi.org/project/claude-swap/) is installed, its usage readings are also used, matched by organization; the newest reading wins.
+- Claude Share never reads the desktop app's encrypted tokens and makes no network requests for quotas.
 
 **Terminal CLI.** `claude --resume` already sees every session. To switch the terminal's login as well, use a CLI switcher such as `claude-swap`. If you used an older `claude-swap` that saved desktop logins in `~/.claude-swap-backup/desktop/`, those logins are imported automatically.
 

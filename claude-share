@@ -17,6 +17,7 @@ import argparse
 import fcntl
 import json
 import re
+import shlex
 import os
 import shutil
 import sqlite3
@@ -43,6 +44,10 @@ LEGACY_SWAP_DESKTOP_DIR = Path.home() / ".claude-swap-backup/desktop"
 BACKUP_DIR = STATE_DIR / "backups"
 LOG_FILE = STATE_DIR / "sync.log"
 QUOTA_CACHE = STATE_DIR / "quotas.json"
+USAGE_FILE = STATE_DIR / "usage.json"
+CLAUDE_SETTINGS = Path.home() / ".claude/settings.json"
+CLAUDE_CLI_CONFIG = Path.home() / ".claude.json"
+RECORDER_MARKER = "record-usage"
 QUOTA_FETCH_TIMEOUT_SECONDS = 60
 AGENT_LABEL = "com.claude-share.sync"
 AGENT_PLIST = Path.home() / f"Library/LaunchAgents/{AGENT_LABEL}.plist"
@@ -53,7 +58,7 @@ LOCK_TIMEOUT_SECONDS = 90
 COOKIE_COPY_ATTEMPTS = 5
 # Commands that change files take the state lock, so the background sync, the
 # menu bar app and a terminal command never write at the same time.
-LOCKING_COMMANDS = {"sync", "use", "save", "add-account", "rename", "forget", "quotas"}
+LOCKING_COMMANDS = {"sync", "use", "save", "add-account", "rename", "forget", "quotas", "track-usage"}
 
 _held_lock_file = None
 
@@ -585,84 +590,284 @@ def desktop_orgs_by_account():
 
 
 def usage_window(window):
+    """claude-swap window -> {usedPct, resetsAt}."""
     if not isinstance(window, dict) or window.get("pct") is None:
         return None
-    resets_at = window.get("resetsAt")
-    return {
-        "usedPct": window["pct"],
-        "leftPct": max(0.0, 100.0 - window["pct"]),
-        "resetsAt": parse_iso_timestamp(resets_at),
-    }
+    return {"usedPct": float(window["pct"]), "resetsAt": parse_iso_timestamp(window.get("resetsAt"))}
 
 
-def fetch_quotas():
+def fetch_swap_quotas():
+    """Usage per organization from claude-swap, or {"error": ...}. None when claude-swap isn't installed."""
     if shutil.which("claude-swap") is None:
-        return {"source": None, "error": "Install claude-swap and add your accounts to it to see quotas.", "accounts": {}}
+        return None
     try:
         result = subprocess.run(["claude-swap", "list", "--json"], capture_output=True, text=True,
                                 timeout=QUOTA_FETCH_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
-        return {"source": "claude-swap", "error": "claude-swap took too long to answer", "accounts": None}
+        return {"error": "claude-swap took too long to answer"}
     if result.returncode != 0:
-        return {"source": "claude-swap", "error": result.stderr.strip()[-300:] or "claude-swap failed", "accounts": None}
+        return {"error": result.stderr.strip()[-300:] or "claude-swap failed"}
     try:
         # Skip anything printed before the JSON (e.g. an update notice).
         swap_accounts = json.loads(result.stdout[result.stdout.index("{"):]).get("accounts", [])
     except ValueError:
-        return {"source": "claude-swap", "error": "claude-swap returned output that isn't JSON", "accounts": None}
+        return {"error": "claude-swap returned output that isn't JSON"}
 
-    orgs_by_account = desktop_orgs_by_account()
-    quotas = {}
+    organizations = {}
     for swap_account in swap_accounts:
         org_uuid = swap_account.get("organizationUuid")
         usage = swap_account.get("usage") or {}
-        entry = {
-            "organization": swap_account.get("organizationName") or swap_account.get("alias") or "",
+        if not org_uuid:
+            continue
+        organizations[org_uuid] = {
+            "name": swap_account.get("organizationName") or swap_account.get("alias"),
             "plan": (swap_account.get("plan") or {}).get("label"),
-            "status": swap_account.get("usageStatus"),
             "fiveHour": usage_window(usage.get("fiveHour")),
             "sevenDay": usage_window(usage.get("sevenDay")),
         }
-        for desktop_account, orgs in orgs_by_account.items():
-            if org_uuid in orgs:
-                quotas.setdefault(desktop_account, []).append(entry)
-    return {"source": "claude-swap", "error": None, "accounts": quotas}
+    return {"error": None, "organizations": organizations, "fetchedAt": time.time()}
+
+
+def refresh_swap_cache():
+    previous = json.loads(QUOTA_CACHE.read_text()) if QUOTA_CACHE.exists() else {}
+    fetched = fetch_swap_quotas()
+    if fetched is None:
+        cache = {}
+    elif fetched["error"]:
+        # Keep the last good numbers (and when they were read) and report the error.
+        cache = {**previous, "error": fetched["error"]}
+    else:
+        cache = fetched
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    temp_path = QUOTA_CACHE.with_suffix(".tmp")
+    temp_path.write_text(json.dumps(cache))
+    os.replace(temp_path, QUOTA_CACHE)
+
+
+def window_left(window, now):
+    """Used-% window -> left-% window; a window whose reset time has passed is full again."""
+    if not window:
+        return None
+    resets_at = window.get("resetsAt")
+    has_reset = resets_at is not None and resets_at <= now
+    return {
+        "leftPct": 100.0 if has_reset else max(0.0, 100.0 - window["usedPct"]),
+        "resetsAt": None if has_reset else resets_at,
+        "hasReset": has_reset,
+    }
+
+
+def combined_quotas():
+    """Per desktop account, the newest reading per organization from Claude Code and claude-swap."""
+    now = time.time()
+    swap = json.loads(QUOTA_CACHE.read_text()) if QUOTA_CACHE.exists() else {}
+    swap_orgs = swap.get("organizations") or {}
+    recorded = load_usage()
+    orgs_by_account = desktop_orgs_by_account()
+    for account_uuid in recorded:
+        orgs_by_account.setdefault(account_uuid, set()).update(recorded[account_uuid])
+
+    accounts = {}
+    for account_uuid, orgs in orgs_by_account.items():
+        readings = {}
+        for org_uuid, record in recorded.get(account_uuid, {}).items():
+            readings[org_uuid] = {"source": "claude-code", "readAt": record.get("recordedAt"),
+                                  "fiveHour": record.get("fiveHour"), "sevenDay": record.get("sevenDay")}
+        for org_uuid in orgs:
+            swap_org = swap_orgs.get(org_uuid)
+            if not swap_org or not (swap_org.get("fiveHour") or swap_org.get("sevenDay")):
+                continue
+            if org_uuid not in readings or (swap.get("fetchedAt") or 0) > (readings[org_uuid]["readAt"] or 0):
+                readings[org_uuid] = {"source": "claude-swap", "readAt": swap.get("fetchedAt"),
+                                      "fiveHour": swap_org.get("fiveHour"), "sevenDay": swap_org.get("sevenDay")}
+        entries = []
+        for org_uuid, reading in sorted(readings.items(), key=lambda item: -(item[1]["readAt"] or 0)):
+            swap_org = swap_orgs.get(org_uuid, {})
+            entries.append({
+                "organizationUuid": org_uuid,
+                "organization": swap_org.get("name"),
+                "plan": swap_org.get("plan"),
+                "source": reading["source"],
+                "readAt": reading["readAt"],
+                "fiveHour": window_left(reading["fiveHour"], now),
+                "sevenDay": window_left(reading["sevenDay"], now),
+            })
+        if entries:
+            accounts[account_uuid] = entries
+    return {
+        "accounts": accounts,
+        "error": swap.get("error"),
+        "trackingEnabled": usage_tracking_enabled(),
+        "swapInstalled": shutil.which("claude-swap") is not None,
+    }
 
 
 def command_quotas(args):
-    if args.refresh or not QUOTA_CACHE.exists():
-        previous = json.loads(QUOTA_CACHE.read_text()) if QUOTA_CACHE.exists() else {}
-        quotas = fetch_quotas()
-        if quotas["accounts"] is None:
-            # Fetch failed: keep the last good numbers (and when they were read) and report the error.
-            quotas["accounts"] = previous.get("accounts", {})
-            quotas["fetchedAt"] = previous.get("fetchedAt")
-        else:
-            quotas["fetchedAt"] = time.time()
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        temp_path = QUOTA_CACHE.with_suffix(".tmp")
-        temp_path.write_text(json.dumps(quotas))
-        os.replace(temp_path, QUOTA_CACHE)
-    quotas = json.loads(QUOTA_CACHE.read_text())
-
+    if args.refresh:
+        refresh_swap_cache()
+    quotas = combined_quotas()
     if args.json:
         print(json.dumps(quotas))
         return
     if quotas.get("error"):
-        print(quotas["error"])
+        print(f"claude-swap: {quotas['error']}")
     for account_uuid in saved_profiles():
-        label = read_profile_meta(account_uuid).get("label", account_uuid)
-        print(label)
-        for entry in quotas["accounts"].get(account_uuid, []):
-            print(f"  {entry['organization']}: {format_window('5h', entry['fiveHour'])}, {format_window('week', entry['sevenDay'])}")
-        if account_uuid not in quotas["accounts"]:
-            print("  quota unknown (account not in claude-swap)")
+        print(read_profile_meta(account_uuid).get("label", account_uuid))
+        entries = quotas["accounts"].get(account_uuid, [])
+        for entry in entries:
+            name = entry["organization"] or entry["organizationUuid"][:8]
+            print(f"  {name}: {format_window('5h', entry['fiveHour'])}, {format_window('week', entry['sevenDay'])}"
+                  f"  [{entry['source']}]")
+        if not entries:
+            print("  no usage data yet")
+    if not quotas["trackingEnabled"]:
+        print("\nTip: `claude-share track-usage` records quotas from your Claude Code sessions.")
 
 
 def format_window(name, window):
     if window is None:
         return f"{name} unknown"
     return f"{name} {window['leftPct']:.0f}% left"
+
+
+# ---------------------------------------------------------------------------
+# Usage recorded from Claude Code itself
+#
+# Claude Code hands its status-line command the subscription limits it reads
+# from every API response (rate_limits.five_hour / seven_day). Claude Share
+# installs a status line that records them per account and organization, so
+# quotas need no extra login, no decryption and no other tool.
+# ---------------------------------------------------------------------------
+
+def session_identity():
+    """(account, organization) of the Claude Code session running the status line."""
+    account = os.environ.get("CLAUDE_CODE_ACCOUNT_UUID")  # set by the desktop app
+    if account:
+        return account, os.environ.get("CLAUDE_CODE_ORGANIZATION_UUID")
+    try:
+        oauth = json.loads(CLAUDE_CLI_CONFIG.read_text()).get("oauthAccount") or {}
+    except (OSError, ValueError):
+        return None, None
+    return oauth.get("accountUuid"), oauth.get("organizationUuid")
+
+
+def load_usage():
+    try:
+        return json.loads(USAGE_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def recorded_window(window):
+    if not isinstance(window, dict) or window.get("used_percentage") is None:
+        return None
+    resets_at = window.get("resets_at")
+    if isinstance(resets_at, str):
+        resets_at = parse_iso_timestamp(resets_at)
+    return {"usedPct": float(window["used_percentage"]), "resetsAt": resets_at}
+
+
+def record_usage(rate_limits, account, organization):
+    windows = {
+        "fiveHour": recorded_window(rate_limits.get("five_hour")),
+        "sevenDay": recorded_window(rate_limits.get("seven_day")),
+    }
+    if not any(windows.values()) or not account:
+        return
+    usage = load_usage()
+    previous = usage.get(account, {}).get(organization or "default", {})
+    if all(previous.get(key) == value for key, value in windows.items()) and \
+            time.time() - previous.get("recordedAt", 0) < 300:
+        return  # unchanged and recent: skip the write (this runs after every response)
+    usage.setdefault(account, {})[organization or "default"] = {**windows, "recordedAt": time.time()}
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    temp_path = USAGE_FILE.with_suffix(f".{os.getpid()}.tmp")
+    temp_path.write_text(json.dumps(usage))
+    os.replace(temp_path, USAGE_FILE)
+
+
+def compact_usage_text(rate_limits):
+    parts = []
+    for key, name in (("five_hour", "5h"), ("seven_day", "7d")):
+        window = recorded_window(rate_limits.get(key))
+        if window:
+            parts.append(f"{name} {max(0, 100 - window['usedPct']):.0f}% left")
+    return " · ".join(parts)
+
+
+def command_record_usage(_args):
+    """Status-line entry point: record limits, then print the status line."""
+    raw_input = sys.stdin.read()
+    try:
+        payload = json.loads(raw_input)
+    except ValueError:
+        payload = {}
+    rate_limits = payload.get("rate_limits") or {}
+    try:
+        record_usage(rate_limits, *session_identity())
+    except OSError as error:
+        log(f"could not record usage: {error}")  # logged, but never breaks the status line
+
+    original = load_state().get("originalStatusLine")
+    if original and original.get("command"):
+        # The user had their own status line: show it exactly as before.
+        result = subprocess.run(original["command"], shell=True, input=raw_input, capture_output=True, text=True)
+        sys.stdout.write(result.stdout)
+    else:
+        print(compact_usage_text(rate_limits))
+
+
+def read_claude_settings():
+    if not CLAUDE_SETTINGS.exists():
+        return {}
+    return json.loads(CLAUDE_SETTINGS.read_text())
+
+
+def write_claude_settings(settings):
+    CLAUDE_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = CLAUDE_SETTINGS.with_name(".settings.json.claude-share-tmp")
+    temp_path.write_text(json.dumps(settings, indent=2) + "\n")
+    os.replace(temp_path, CLAUDE_SETTINGS)
+
+
+def usage_tracking_enabled():
+    try:
+        command = (read_claude_settings().get("statusLine") or {}).get("command", "")
+    except (OSError, ValueError):
+        return False
+    return RECORDER_MARKER in command and "claude-share" in command
+
+
+def command_track_usage(args):
+    settings = read_claude_settings()
+    current = settings.get("statusLine")
+    if args.off:
+        if not usage_tracking_enabled():
+            print("Usage tracking is not on.")
+            return
+        state = load_state()
+        original = state.pop("originalStatusLine", None)
+        if original:
+            settings["statusLine"] = original
+        else:
+            settings.pop("statusLine", None)
+        write_claude_settings(settings)
+        save_state(state)
+        print("Usage tracking off; your previous status line is restored.")
+        return
+
+    script = Path(__file__).resolve()
+    if current and not usage_tracking_enabled():
+        state = load_state()
+        state["originalStatusLine"] = current  # keep it: it is still shown, and restored on --off
+        save_state(state)
+    settings["statusLine"] = {
+        "type": "command",
+        "command": f"/usr/bin/python3 {shlex.quote(str(script))} {RECORDER_MARKER}",
+        "padding": 0,
+    }
+    write_claude_settings(settings)
+    print("Usage tracking on: quotas appear after the next Claude Code reply on each account.")
 
 
 def main():
@@ -705,6 +910,13 @@ def main():
     forget = subcommands.add_parser("forget", help="delete a saved login")
     forget.add_argument("account")
     forget.set_defaults(handler=command_forget)
+
+    record = subcommands.add_parser("record-usage", help="status-line hook: record Claude Code's usage limits")
+    record.set_defaults(handler=command_record_usage)
+
+    track = subcommands.add_parser("track-usage", help="install the status-line hook that records quotas")
+    track.add_argument("--off", action="store_true", help="remove it and restore any previous status line")
+    track.set_defaults(handler=command_track_usage)
 
     quotas = subcommands.add_parser("quotas", help="5-hour and weekly quota left per account (via claude-swap)")
     quotas.add_argument("--refresh", action="store_true", help="fetch now instead of using the cache")

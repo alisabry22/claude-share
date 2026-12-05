@@ -18,23 +18,29 @@ struct AccountsSummary: Decodable {
     let lastSync: Double?
 }
 
-/// Usage per desktop account, from `claude-share quotas --json` (via claude-swap).
+/// Usage per desktop account, from `claude-share quotas --json`: readings recorded from
+/// Claude Code's status line, plus claude-swap when it is installed.
 struct QuotaSummary: Decodable {
     struct Window: Decodable {
         let leftPct: Double
         let resetsAt: Double?
+        let hasReset: Bool
     }
 
     struct Entry: Decodable {
-        let organization: String
+        let organizationUuid: String
+        let organization: String?
         let plan: String?
+        let source: String
+        let readAt: Double?
         let fiveHour: Window?
         let sevenDay: Window?
     }
 
-    let error: String?
     let accounts: [String: [Entry]]
-    let fetchedAt: Double?
+    let error: String?
+    let trackingEnabled: Bool
+    let swapInstalled: Bool
 }
 
 struct ScriptResult {
@@ -147,25 +153,25 @@ final class MenuController: NSObject, NSMenuDelegate {
     // MARK: - Menu sections
 
     private func buildMenu(for summary: AccountsSummary) {
-        menu.addItem(disabledItem("Claude desktop account"))
+        menu.addItem(disabledItem("Claude accounts"))
         for account in summary.accounts {
-            let item = actionItem(account.label, #selector(switchAccount(_:)))
+            let entries = quotas?.accounts[account.uuid] ?? []
+            let plan = entries.first?.plan.map { "  ·  \($0)" } ?? ""
+            let item = actionItem(account.label + plan, #selector(switchAccount(_:)))
             item.state = account.active ? .on : .off
             item.representedObject = account
-            item.toolTip = account.uuid
+            item.toolTip = account.active ? "Signed in" : "Switch Claude to this account"
             menu.addItem(item)
-            addQuotaLines(for: account.uuid)
+            addQuotaRows(entries, isActive: account.active)
+        }
+        if summary.activeUuid == nil {
+            menu.addItem(indentedItem("Signed out — sign in inside Claude"))
         }
         if let error = quotas?.error {
-            menu.addItem(disabledItem("Quota refresh failed: \(error.prefix(80))"))
+            menu.addItem(indentedItem("claude-swap: \(error.prefix(70))"))
         }
-        if let fetchedAt = quotas?.fetchedAt {
-            menu.addItem(disabledItem("Quotas updated \(lastSyncText(fetchedAt))"))
-        }
-        menu.addItem(actionItem("Refresh Quotas", #selector(refreshQuotasNow)))
-        if summary.activeUuid == nil {
-            menu.addItem(disabledItem("Signed out — sign in inside Claude"))
-        }
+
+        menu.addItem(.separator())
         menu.addItem(actionItem("Add Another Account…", #selector(addAccount)))
         if let active = summary.accounts.first(where: { $0.active }) {
             let rename = actionItem("Rename “\(active.label)”…", #selector(renameAccount(_:)))
@@ -174,52 +180,52 @@ final class MenuController: NSObject, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
-        menu.addItem(disabledItem("\(summary.sharedSessions) Code sessions shared across accounts"))
-        menu.addItem(disabledItem("Last sync: \(lastSyncText(summary.lastSync))"))
+        menu.addItem(disabledItem("\(summary.sharedSessions) Code sessions shared · synced \(lastSyncText(summary.lastSync))"))
         menu.addItem(actionItem("Sync Sessions Now", #selector(syncNow), key: "s"))
         let backgroundSync = actionItem("Sync Automatically", #selector(toggleBackgroundSync(_:)))
         backgroundSync.state = summary.backgroundSync ? .on : .off
         backgroundSync.representedObject = summary.backgroundSync
         menu.addItem(backgroundSync)
-        menu.addItem(actionItem("Open Sync Log", #selector(openLog)))
 
         menu.addItem(.separator())
+        let tracking = actionItem("Track Usage from Claude Code", #selector(toggleUsageTracking(_:)))
+        tracking.state = (quotas?.trackingEnabled ?? false) ? .on : .off
+        tracking.toolTip = "Adds a Claude Code status line that records your 5-hour and weekly limits after each reply."
+        menu.addItem(tracking)
+        menu.addItem(actionItem("Refresh Quotas", #selector(refreshQuotasNow), key: "r"))
         let startAtLogin = actionItem("Start at Login", #selector(toggleStartAtLogin(_:)))
         startAtLogin.state = loginItem.isEnabled ? .on : .off
         menu.addItem(startAtLogin)
+        menu.addItem(actionItem("Open Sync Log", #selector(openLog)))
     }
 
-    private func addQuotaLines(for accountUuid: String) {
-        // On a failed refresh the script keeps the last good numbers, so show them alongside the error.
-        guard let quotas, quotas.fetchedAt != nil else { return }
-        guard let entries = quotas.accounts[accountUuid], !entries.isEmpty else {
-            menu.addItem(indentedItem("Quota unknown — add this account to claude-swap"))
+    private func addQuotaRows(_ entries: [QuotaSummary.Entry], isActive: Bool) {
+        guard !entries.isEmpty else {
+            let hint = (quotas?.trackingEnabled ?? false)
+                ? "No usage yet — appears after a Claude Code reply"
+                : "No usage yet — turn on Track Usage below"
+            menu.addItem(indentedItem(hint))
             return
         }
         for entry in entries {
-            let plan = entry.plan.map { " (\($0))" } ?? ""
-            menu.addItem(indentedItem("\(entry.organization)\(plan)"))
+            if entries.count > 1 {
+                menu.addItem(indentedItem(entry.organization ?? "Organization \(entry.organizationUuid.prefix(8))"))
+            }
             menu.addItem(quotaBar(title: "5-hour", window: entry.fiveHour))
             menu.addItem(quotaBar(title: "Weekly", window: entry.sevenDay))
+            if !isActive, let readAt = entry.readAt {
+                menu.addItem(indentedItem("as of \(lastSyncText(readAt))"))
+            }
         }
     }
 
     private func quotaBar(title: String, window: QuotaSummary.Window?) -> NSMenuItem {
         guard let window else {
-            return QuotaBarView.menuItem(title: title, leftFraction: nil, detail: "unknown")
+            return QuotaBarView.menuItem(title: title, leftFraction: nil, detail: "no data")
         }
-        var detail = "\(Int(window.leftPct.rounded()))% left"
-        if let resetsAt = window.resetsAt {
-            detail += " · resets \(Self.resetFormatter.string(from: Date(timeIntervalSince1970: resetsAt)))"
-        }
+        let detail = QuotaText.detail(leftPct: window.leftPct, resetsAt: window.resetsAt, hasReset: window.hasReset)
         return QuotaBarView.menuItem(title: title, leftFraction: window.leftPct / 100, detail: detail)
     }
-
-    private static let resetFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "EEE HH:mm"
-        return formatter
-    }()
 
     // MARK: - Actions
 
@@ -270,6 +276,17 @@ final class MenuController: NSObject, NSMenuDelegate {
         runInBackground([isInstalled ? "uninstall" : "install"], successMessage: nil)
     }
 
+    @objc private func toggleUsageTracking(_ sender: NSMenuItem) {
+        let turningOn = sender.state != .on
+        if turningOn {
+            guard confirm(
+                title: "Track usage from Claude Code?",
+                message: "Claude Share will add a status line to ~/.claude/settings.json. Claude Code runs it after each reply and passes your 5-hour and weekly limits, which Claude Share saves per account. If you already have a status line, it keeps showing exactly as before. Turn this off any time to restore your settings."
+            ) else { return }
+        }
+        runInBackground(["track-usage"] + (turningOn ? [] : ["--off"]), successMessage: nil)
+    }
+
     @objc private func toggleStartAtLogin(_ sender: NSMenuItem) {
         do {
             try loginItem.setEnabled(sender.state != .on)
@@ -304,6 +321,7 @@ final class MenuController: NSObject, NSMenuDelegate {
                 } else if let successMessage {
                     self.showAlert(title: "Done", message: successMessage)
                 }
+                self.refreshQuotas()
             }
         }
     }

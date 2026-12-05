@@ -139,3 +139,37 @@ struct LoginItem {
         try data.write(to: plistURL, options: .atomic)
     }
 }
+
+/// The right-hand text of a quota row: "42% left · resets in 3h 5m", "Full", ...
+enum QuotaText {
+    static func detail(leftPct: Double, resetsAt: Double?, hasReset: Bool, now: Date = Date()) -> String {
+        if hasReset || leftPct >= 99.5 {
+            return "Full"
+        }
+        var text = "\(Int(leftPct.rounded()))% left"
+        if let resetsAt {
+            text += " · resets \(resetText(resetsAt, now: now))"
+        }
+        return text
+    }
+
+    /// "in 45m" / "in 3h 5m" within a day, otherwise a weekday and time.
+    static func resetText(_ epochSeconds: Double, now: Date = Date()) -> String {
+        let seconds = Int(epochSeconds - now.timeIntervalSince1970)
+        if seconds <= 60 {
+            return "now"
+        }
+        if seconds < 24 * 3600 {
+            let hours = seconds / 3600
+            let minutes = (seconds % 3600) / 60
+            return hours > 0 ? "in \(hours)h \(minutes)m" : "in \(minutes)m"
+        }
+        return weekdayFormatter.string(from: Date(timeIntervalSince1970: epochSeconds))
+    }
+
+    private static let weekdayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "EEE HH:mm"
+        return formatter
+    }()
+}
