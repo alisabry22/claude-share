@@ -157,8 +157,9 @@ final class MenuController: NSObject, NSMenuDelegate {
             addQuotaLines(for: account.uuid)
         }
         if let error = quotas?.error {
-            menu.addItem(disabledItem(error))
-        } else if let fetchedAt = quotas?.fetchedAt {
+            menu.addItem(disabledItem("Quota refresh failed: \(error.prefix(80))"))
+        }
+        if let fetchedAt = quotas?.fetchedAt {
             menu.addItem(disabledItem("Quotas updated \(lastSyncText(fetchedAt))"))
         }
         menu.addItem(actionItem("Refresh Quotas", #selector(refreshQuotasNow)))
@@ -189,7 +190,8 @@ final class MenuController: NSObject, NSMenuDelegate {
     }
 
     private func addQuotaLines(for accountUuid: String) {
-        guard let quotas, quotas.error == nil else { return }
+        // On a failed refresh the script keeps the last good numbers, so show them alongside the error.
+        guard let quotas, quotas.fetchedAt != nil else { return }
         guard let entries = quotas.accounts[accountUuid], !entries.isEmpty else {
             menu.addItem(indentedItem("Quota unknown — add this account to claude-swap"))
             return

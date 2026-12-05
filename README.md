@@ -91,3 +91,10 @@ rm -rf ~/Applications/"Claude Share.app" ~/.claude-share   # also deletes saved 
 ## License
 
 MIT
+
+## Development
+
+```bash
+/usr/bin/python3 -m unittest discover tests   # unit tests (the app runs the system Python)
+./build-app.sh                                  # universal app + release zip in build/
+```

@@ -14,7 +14,9 @@ is saved as a profile under ~/.claude-share/profiles and restored on switch.
 """
 
 import argparse
+import fcntl
 import json
+import re
 import os
 import shutil
 import sqlite3
@@ -46,11 +48,53 @@ AGENT_LABEL = "com.claude-share.sync"
 AGENT_PLIST = Path.home() / f"Library/LaunchAgents/{AGENT_LABEL}.plist"
 SESSION_GLOB = "local_*.json"
 BACKUPS_TO_KEEP = 10
+LOCK_FILE = STATE_DIR / "lock"
+LOCK_TIMEOUT_SECONDS = 90
+COOKIE_COPY_ATTEMPTS = 5
+# Commands that change files take the state lock, so the background sync, the
+# menu bar app and a terminal command never write at the same time.
+LOCKING_COMMANDS = {"sync", "use", "save", "add-account", "rename", "forget", "quotas"}
+
+_held_lock_file = None
+
+
+def acquire_state_lock(timeout_seconds):
+    """Hold an exclusive lock until the process exits. Returns False on timeout."""
+    global _held_lock_file
+    if _held_lock_file is not None:
+        return True
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_file = open(LOCK_FILE, "w")
+    deadline = time.time() + timeout_seconds
+    while True:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _held_lock_file = lock_file
+            return True
+        except BlockingIOError:
+            if time.time() >= deadline:
+                lock_file.close()
+                return False
+            time.sleep(0.2)
+
+
+def parse_iso_timestamp(value):
+    """ISO-8601 to epoch seconds, accepting 'Z' and any number of fractional digits (Python 3.9 can't)."""
+    if not value:
+        return None
+    normalized = value.replace("Z", "+00:00")
+    match = re.match(r"^(.*T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$", normalized)
+    if match:
+        base, fraction, offset = match.groups()
+        fraction = ((fraction or "") + "000000")[:6]
+        normalized = f"{base}.{fraction}{offset}"
+    return datetime.fromisoformat(normalized).timestamp()
 
 
 def org_folders():
+    """Every <account>/<org> session folder; empty before the Code tab was ever used."""
     if not SESSIONS_ROOT.is_dir():
-        sys.exit(f"Claude desktop session folder not found: {SESSIONS_ROOT}")
+        return []
     return sorted(
         org for account in SESSIONS_ROOT.iterdir() if account.is_dir() and not account.name.startswith(".")
         for org in account.iterdir() if org.is_dir()
@@ -67,6 +111,15 @@ def short_key(folder):
 
 def sessions_in(folder):
     return {path.name: path for path in folder.glob(SESSION_GLOB)}
+
+
+def is_complete_session_file(path):
+    """False for a file the app is in the middle of writing."""
+    try:
+        json.loads(path.read_text())
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def load_state():
@@ -130,20 +183,27 @@ def copy_atomically(source, destination):
 
 
 def plan_sync(folders, state):
-    """Work out which sessions were deleted and which copies each folder needs."""
-    on_disk = {folder: sessions_in(folder) for folder in folders}
+    """Work out which sessions were deleted and which copies each folder needs.
 
-    # A session counts as deleted only if a folder that already had it
-    # (at the last sync) no longer does. New folders never delete anything.
-    deleted = set()
+    A session counts as deleted when a folder that had it at the last sync no
+    longer does, and only after it stays missing for two syncs in a row, so a
+    file the app is briefly rewriting is never mistaken for a deletion.
+    New folders never delete anything.
+    """
+    on_disk = {folder: sessions_in(folder) for folder in folders}
+    previously_pending = set(state.get("pendingDeletes", []))
+
+    missing = set()
     for folder, files in on_disk.items():
         previously_seen = set(state.get("folders", {}).get(folder_key(folder), []))
-        deleted |= previously_seen - set(files)
+        missing |= previously_seen - set(files)
+    deleted = missing & previously_pending
+    pending = missing - deleted
 
     newest = {}
     for files in on_disk.values():
         for name, path in files.items():
-            if name in deleted:
+            if name in missing or not is_complete_session_file(path):
                 continue
             if name not in newest or path.stat().st_mtime > newest[name].stat().st_mtime:
                 newest[name] = path
@@ -158,20 +218,25 @@ def plan_sync(folders, state):
                 copies.append((source, folder / name))
 
     removals = [files[name] for files in on_disk.values() for name in deleted if name in files]
-    return newest, copies, removals
+    return newest, copies, removals, pending
 
 
 def command_sync(args):
     folders = org_folders()
+    if not folders:
+        if not args.quiet:
+            print(f"No Claude Code sessions yet ({SESSIONS_ROOT} is empty or missing).")
+        return
     state = load_state()
-    newest, copies, removals = plan_sync(folders, state)
+    newest, copies, removals, pending = plan_sync(folders, state)
 
     if args.dry_run:
         for source, destination in copies:
             print(f"copy   {session_title(source)!r}: {short_key(source.parent)} -> {short_key(destination.parent)}")
         for path in removals:
             print(f"delete {session_title(path)!r} from {short_key(path.parent)}")
-        print(f"{len(copies)} copies, {len(removals)} deletions (dry run, nothing changed)")
+        print(f"{len(copies)} copies, {len(removals)} deletions, {len(pending)} awaiting confirmation "
+              "(dry run, nothing changed)")
         return
 
     if (copies or removals) and not state.get("backedUp"):
@@ -182,9 +247,14 @@ def command_sync(args):
     for source, destination in copies:
         copy_atomically(source, destination)
     for path in removals:
-        path.unlink()
+        path.unlink(missing_ok=True)
 
-    state["folders"] = {folder_key(folder): sorted(sessions_in(folder)) for folder in folders}
+    # Sessions awaiting confirmation stay "seen" so the next sync can confirm them.
+    state["folders"] = {
+        folder_key(folder): sorted(set(sessions_in(folder)) | (pending & set(state.get("folders", {}).get(folder_key(folder), []))))
+        for folder in folders
+    }
+    state["pendingDeletes"] = sorted(pending)
     state["lastSync"] = time.time()
     save_state(state)
 
@@ -195,6 +265,9 @@ def command_sync(args):
 
 def command_status(_args):
     folders = org_folders()
+    if not folders:
+        print(f"No Claude Code sessions yet ({SESSIONS_ROOT} is empty or missing).")
+        return
     active = current_account()
     all_sessions = set()
     for folder in folders:
@@ -256,11 +329,10 @@ def command_uninstall(_args):
 # ---------------------------------------------------------------------------
 
 def claude_is_running():
-    result = subprocess.run(
-        ["osascript", "-e", f'application id "{DESKTOP_BUNDLE_ID}" is running'],
-        capture_output=True, text=True, check=True,
-    )
-    return result.stdout.strip() == "true"
+    # lsappinfo answers for apps that aren't installed too (osascript errors on those).
+    result = subprocess.run(["lsappinfo", "find", f"bundleid={DESKTOP_BUNDLE_ID}"],
+                            capture_output=True, text=True, check=True)
+    return bool(result.stdout.strip())
 
 
 def quit_claude():
@@ -309,15 +381,8 @@ def save_current_profile(label=None):
     folder.mkdir(parents=True, exist_ok=True)
     os.chmod(PROFILES_DIR, 0o700)
 
-    cookies_copy = folder / "Cookies"
     if DESKTOP_COOKIES.exists():
-        temp_copy = folder / ".Cookies.tmp"
-        temp_copy.unlink(missing_ok=True)
-        # sqlite's backup API gives a consistent copy even while the app has the DB open.
-        with sqlite3.connect(f"file:{DESKTOP_COOKIES}?mode=ro", uri=True) as source, \
-                sqlite3.connect(temp_copy) as destination:
-            source.backup(destination)
-        os.replace(temp_copy, cookies_copy)
+        copy_cookies_database(DESKTOP_COOKIES, folder / "Cookies")
 
     meta = read_profile_meta(account_uuid)
     meta["auth"] = {key: config[key] for key in DESKTOP_AUTH_KEYS if key in config}
@@ -325,6 +390,26 @@ def save_current_profile(label=None):
     meta["savedAt"] = time.time()
     write_profile_meta(account_uuid, meta)
     return account_uuid
+
+
+def copy_cookies_database(source_path, destination_path):
+    """Consistent copy via sqlite's backup API, safe while the app has the database open."""
+    temp_copy = destination_path.with_name(".Cookies.tmp")
+    for attempt in range(COOKIE_COPY_ATTEMPTS):
+        temp_copy.unlink(missing_ok=True)
+        source = sqlite3.connect(f"file:{source_path}?mode=ro", uri=True, timeout=5)
+        destination = sqlite3.connect(temp_copy)
+        try:
+            source.backup(destination)
+            break
+        except sqlite3.OperationalError:
+            if attempt == COOKIE_COPY_ATTEMPTS - 1:
+                raise
+            time.sleep(1)
+        finally:
+            source.close()
+            destination.close()
+    os.replace(temp_copy, destination_path)
 
 
 def restore_profile(account_uuid):
@@ -391,10 +476,12 @@ def sync_quietly():
 
 
 def command_accounts(args):
-    import_legacy_swap_profiles()
     active = current_account()
-    if active and active not in saved_profiles():
-        save_current_profile()
+    # Saving is a write: only do it when no other command holds the lock, so the menu never waits.
+    if acquire_state_lock(timeout_seconds=0):
+        import_legacy_swap_profiles()
+        if active and active not in saved_profiles():
+            save_current_profile()
 
     unique_sessions = set()
     if SESSIONS_ROOT.is_dir():
@@ -455,20 +542,27 @@ def command_use(args):
     if target == current_account():
         print("Already signed in to that account.")
         return
+    if not read_profile_meta(target).get("auth"):
+        sys.exit(f"The saved login for {target} is incomplete; sign in to it in Claude and save it again.")
+
     quit_claude()
-    save_current_profile()  # keep the latest (possibly refreshed) token of the account we leave
-    restore_profile(target)
-    sync_quietly()
-    launch_claude()
+    try:
+        save_current_profile()  # keep the latest (possibly refreshed) token of the account we leave
+        restore_profile(target)
+        sync_quietly()
+    finally:
+        launch_claude()  # never leave Claude closed, even if a step above failed
     log(f"switched desktop app to {read_profile_meta(target)['label']} ({target})")
 
 
 def command_add_account(_args):
     quit_claude()
-    if save_current_profile() is None and current_account():
-        sys.exit("Could not save the current login; not signing out.")
-    clear_desktop_login()
-    launch_claude()
+    try:
+        if current_account() and save_current_profile() is None:
+            sys.exit("Could not save the current login; not signing out.")
+        clear_desktop_login()
+    finally:
+        launch_claude()
     log("desktop app signed out locally; sign in with the new account and it will be saved automatically")
 
 
@@ -497,18 +591,25 @@ def usage_window(window):
     return {
         "usedPct": window["pct"],
         "leftPct": max(0.0, 100.0 - window["pct"]),
-        "resetsAt": datetime.fromisoformat(resets_at).timestamp() if resets_at else None,
+        "resetsAt": parse_iso_timestamp(resets_at),
     }
 
 
 def fetch_quotas():
     if shutil.which("claude-swap") is None:
         return {"source": None, "error": "Install claude-swap and add your accounts to it to see quotas.", "accounts": {}}
-    result = subprocess.run(["claude-swap", "list", "--json"], capture_output=True, text=True,
-                            timeout=QUOTA_FETCH_TIMEOUT_SECONDS)
+    try:
+        result = subprocess.run(["claude-swap", "list", "--json"], capture_output=True, text=True,
+                                timeout=QUOTA_FETCH_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return {"source": "claude-swap", "error": "claude-swap took too long to answer", "accounts": None}
     if result.returncode != 0:
-        return {"source": "claude-swap", "error": result.stderr.strip()[-300:] or "claude-swap failed", "accounts": {}}
-    swap_accounts = json.loads(result.stdout).get("accounts", [])
+        return {"source": "claude-swap", "error": result.stderr.strip()[-300:] or "claude-swap failed", "accounts": None}
+    try:
+        # Skip anything printed before the JSON (e.g. an update notice).
+        swap_accounts = json.loads(result.stdout[result.stdout.index("{"):]).get("accounts", [])
+    except ValueError:
+        return {"source": "claude-swap", "error": "claude-swap returned output that isn't JSON", "accounts": None}
 
     orgs_by_account = desktop_orgs_by_account()
     quotas = {}
@@ -530,8 +631,14 @@ def fetch_quotas():
 
 def command_quotas(args):
     if args.refresh or not QUOTA_CACHE.exists():
+        previous = json.loads(QUOTA_CACHE.read_text()) if QUOTA_CACHE.exists() else {}
         quotas = fetch_quotas()
-        quotas["fetchedAt"] = time.time()
+        if quotas["accounts"] is None:
+            # Fetch failed: keep the last good numbers (and when they were read) and report the error.
+            quotas["accounts"] = previous.get("accounts", {})
+            quotas["fetchedAt"] = previous.get("fetchedAt")
+        else:
+            quotas["fetchedAt"] = time.time()
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         temp_path = QUOTA_CACHE.with_suffix(".tmp")
         temp_path.write_text(json.dumps(quotas))
@@ -605,6 +712,11 @@ def main():
     quotas.set_defaults(handler=command_quotas)
 
     args = parser.parse_args()
+    if args.command in LOCKING_COMMANDS and not (args.command == "quotas" and not args.refresh):
+        if not acquire_state_lock(LOCK_TIMEOUT_SECONDS):
+            if getattr(args, "quiet", False):
+                return  # background sync: try again next round
+            sys.exit("Another claude-share command is still running; try again in a moment.")
     args.handler(args)
 
 
