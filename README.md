@@ -10,14 +10,25 @@ A small macOS menu bar app (plus a CLI) for people who use the **Claude desktop 
 
 ## Install
 
-Requires macOS 13+ with the Xcode Command Line Tools (`xcode-select --install`) and the Claude desktop app.
+Requires macOS 13+ and the Xcode Command Line Tools (`xcode-select --install`), which provide `python3`.
+
+### Download the app
+
+1. Download `Claude-Share-<version>.zip` from the [latest release](https://github.com/alisabry22/claude-share/releases/latest), unzip it, and move **Claude Share.app** to `/Applications`.
+2. The app isn't notarized by Apple. The first time you open it, macOS will block it: go to **System Settings → Privacy & Security** and click **Open Anyway**. Or run:
+   ```bash
+   xattr -dr com.apple.quarantine "/Applications/Claude Share.app"
+   ```
+3. Look for the two-people icon in the menu bar. Turn on **Start at Login** and **Sync Automatically** from its menu.
+
+### Build from source
 
 ```bash
-git clone <this repo> && cd claude-share
+git clone https://github.com/alisabry22/claude-share && cd claude-share
 ./install.sh
 ```
 
-This builds `~/Applications/Claude Share.app`, starts it at login, links the CLI to `~/.local/bin/claude-share`, and turns on background session sync (every 30s). Look for the two-people icon in the menu bar.
+This builds a universal app into `~/Applications`, starts it at login and links the CLI to `~/.local/bin`, and turns on background session sync. `./build-app.sh` only builds `build/Claude Share.app` and a release zip.
 
 ## Using it
 
@@ -25,6 +36,7 @@ This builds `~/Applications/Claude Share.app`, starts it at login, links the CLI
 
 | Item | What it does |
 |---|---|
+| Menu bar gauge | The icon has two mini bars showing the signed-in account's quota left (top: 5-hour, bottom: weekly). They're green when plenty is left, orange when it's getting low and red when it's nearly out. |
 | Account list | Click an account to switch. Claude quits and reopens signed in to it. |
 | Add Another Account… | Saves the current login, then reopens Claude signed out so you can sign in with another account. The old login is saved locally, not logged out. |
 | Rename… | Give the signed-in account a friendly name. |

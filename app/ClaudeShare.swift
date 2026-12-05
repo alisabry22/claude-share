@@ -89,11 +89,12 @@ final class MenuController: NSObject, NSMenuDelegate {
     private var quotas: QuotaSummary?
     private var quotaTimer: Timer?
     private static let quotaRefreshSeconds: TimeInterval = 120
+    private static let symbolName = "person.2.circle"
+    private let loginItem = LoginItem(label: "com.claude-share.app")
 
     override init() {
         super.init()
-        statusItem.button?.image = NSImage(systemSymbolName: "person.2.circle", accessibilityDescription: "Claude Share")
-        statusItem.button?.imagePosition = .imageLeading
+        updateStatusGauge()
         menu.delegate = self
         statusItem.menu = menu
         quotas = ClaudeShareScript.loadQuotas(refresh: false)
@@ -108,24 +109,22 @@ final class MenuController: NSObject, NSMenuDelegate {
             let fresh = ClaudeShareScript.loadQuotas(refresh: true)
             DispatchQueue.main.async {
                 if let fresh { self.quotas = fresh }
-                self.updateStatusTitle()
+                self.updateStatusGauge()
             }
         }
     }
 
-    /// Shows the signed-in account's quota left next to the menu bar icon.
-    private func updateStatusTitle() {
-        guard case .success(let summary) = ClaudeShareScript.loadSummary(),
-              let activeUuid = summary.activeUuid,
-              let entry = quotas?.accounts[activeUuid]?.first(where: { $0.fiveHour != nil || $0.sevenDay != nil })
-        else {
-            statusItem.button?.title = ""
-            return
+    /// Menu bar icon plus two mini bars: the signed-in account's 5-hour (top) and weekly (bottom) quota left.
+    private func updateStatusGauge() {
+        var leftFractions: [Double] = []
+        if case .success(let summary) = ClaudeShareScript.loadSummary(),
+           let activeUuid = summary.activeUuid,
+           let entry = quotas?.accounts[activeUuid]?.first(where: { $0.fiveHour != nil || $0.sevenDay != nil }) {
+            leftFractions = [entry.fiveHour, entry.sevenDay].compactMap { $0.map { $0.leftPct / 100 } }
         }
-        statusItem.button?.title = " " + [
-            entry.fiveHour.map { "5h \(Int($0.leftPct))%" },
-            entry.sevenDay.map { "7d \(Int($0.leftPct))%" },
-        ].compactMap { $0 }.joined(separator: " · ")
+        statusItem.button?.image = StatusGauge.image(
+            symbolName: Self.symbolName, accessibilityDescription: "Claude Share", leftFractions: leftFractions
+        )
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -182,6 +181,11 @@ final class MenuController: NSObject, NSMenuDelegate {
         backgroundSync.representedObject = summary.backgroundSync
         menu.addItem(backgroundSync)
         menu.addItem(actionItem("Open Sync Log", #selector(openLog)))
+
+        menu.addItem(.separator())
+        let startAtLogin = actionItem("Start at Login", #selector(toggleStartAtLogin(_:)))
+        startAtLogin.state = loginItem.isEnabled ? .on : .off
+        menu.addItem(startAtLogin)
     }
 
     private func addQuotaLines(for accountUuid: String) {
@@ -193,17 +197,20 @@ final class MenuController: NSObject, NSMenuDelegate {
         for entry in entries {
             let plan = entry.plan.map { " (\($0))" } ?? ""
             menu.addItem(indentedItem("\(entry.organization)\(plan)"))
-            menu.addItem(indentedItem("5-hour: \(windowText(entry.fiveHour))   Weekly: \(windowText(entry.sevenDay))", level: 2))
+            menu.addItem(quotaBar(title: "5-hour", window: entry.fiveHour))
+            menu.addItem(quotaBar(title: "Weekly", window: entry.sevenDay))
         }
     }
 
-    private func windowText(_ window: QuotaSummary.Window?) -> String {
-        guard let window else { return "unknown" }
-        var text = "\(Int(window.leftPct.rounded()))% left"
-        if let resetsAt = window.resetsAt {
-            text += ", resets \(Self.resetFormatter.string(from: Date(timeIntervalSince1970: resetsAt)))"
+    private func quotaBar(title: String, window: QuotaSummary.Window?) -> NSMenuItem {
+        guard let window else {
+            return QuotaBarView.menuItem(title: title, leftFraction: nil, detail: "unknown")
         }
-        return text
+        var detail = "\(Int(window.leftPct.rounded()))% left"
+        if let resetsAt = window.resetsAt {
+            detail += " · resets \(Self.resetFormatter.string(from: Date(timeIntervalSince1970: resetsAt)))"
+        }
+        return QuotaBarView.menuItem(title: title, leftFraction: window.leftPct / 100, detail: detail)
     }
 
     private static let resetFormatter: DateFormatter = {
@@ -259,6 +266,14 @@ final class MenuController: NSObject, NSMenuDelegate {
     @objc private func toggleBackgroundSync(_ sender: NSMenuItem) {
         let isInstalled = sender.representedObject as? Bool ?? false
         runInBackground([isInstalled ? "uninstall" : "install"], successMessage: nil)
+    }
+
+    @objc private func toggleStartAtLogin(_ sender: NSMenuItem) {
+        do {
+            try loginItem.setEnabled(sender.state != .on)
+        } catch {
+            showAlert(title: "Could not change Start at Login", message: error.localizedDescription)
+        }
     }
 
     @objc private func openLog() {
@@ -333,8 +348,3 @@ final class MenuController: NSObject, NSMenuDelegate {
         return item
     }
 }
-
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-let controller = MenuController()
-app.run()
