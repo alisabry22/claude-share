@@ -3,6 +3,7 @@
 A small macOS menu bar app (plus a CLI) for people who use the **Claude desktop app's Code tab** with more than one account:
 
 - **Switch accounts in one click.** No logging out and back in, and the login you leave stays valid.
+- **See how much quota each account has left.** The menu shows the 5-hour and weekly quota for every account, with reset times, and the menu bar shows the signed-in account's.
 - **See every Code session from every account.** Start a chat on one account and continue it on another, for example when one hits its usage limit.
 
 > Unofficial community tool, not affiliated with or supported by Anthropic. It relies on how the desktop app stores data on disk today, which is undocumented and may change with any app update.
@@ -27,6 +28,7 @@ This builds `~/Applications/Claude Share.app`, starts it at login, links the CLI
 | Account list | Click an account to switch. Claude quits and reopens signed in to it. |
 | Add Another Account… | Saves the current login, then reopens Claude signed out so you can sign in with another account. The old login is saved locally, not logged out. |
 | Rename… | Give the signed-in account a friendly name. |
+| Quota lines | 5-hour and weekly quota left per account and organization, refreshed every 2 minutes. |
 | Sync Sessions Now / Sync Automatically | Share Code sessions across all accounts. |
 
 **CLI:**
@@ -40,6 +42,7 @@ claude-share forget <acct>       # delete a saved login
 claude-share status              # session counts per account/org
 claude-share sync [--dry-run]    # share sessions now
 claude-share install|uninstall   # background sync on/off
+claude-share quotas [--refresh]  # 5-hour / weekly quota left per account
 ```
 
 ## How it works
@@ -51,6 +54,8 @@ claude-share install|uninstall   # background sync on/off
 - A newly added account never deletes anything.
 
 **Accounts.** The desktop login is the app's `Cookies` database plus three keys in its `config.json` (`oauth:tokenCache`, `oauth:tokenCacheV2`, `lastKnownAccountUuid`). Switching quits Claude, saves the current login into `~/.claude-share/profiles/<account>/`, restores the target's, syncs sessions and reopens Claude. All other app settings are left as they are.
+
+**Quotas.** Usage comes from [`claude-swap`](https://pypi.org/project/claude-swap/) (`claude-swap list --json`), which keeps a terminal login per account and fetches usage itself. Claude Share matches those accounts to desktop accounts by organization. Any account you haven't added to `claude-swap` (`cswap add`) shows "quota unknown". Claude Share never reads the desktop app's encrypted tokens.
 
 **Terminal CLI.** `claude --resume` already sees every session. To switch the terminal's login as well, use a CLI switcher such as `claude-swap`. If you used an older `claude-swap` that saved desktop logins in `~/.claude-swap-backup/desktop/`, those logins are imported automatically.
 

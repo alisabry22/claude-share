@@ -18,6 +18,25 @@ struct AccountsSummary: Decodable {
     let lastSync: Double?
 }
 
+/// Usage per desktop account, from `claude-share quotas --json` (via claude-swap).
+struct QuotaSummary: Decodable {
+    struct Window: Decodable {
+        let leftPct: Double
+        let resetsAt: Double?
+    }
+
+    struct Entry: Decodable {
+        let organization: String
+        let plan: String?
+        let fiveHour: Window?
+        let sevenDay: Window?
+    }
+
+    let error: String?
+    let accounts: [String: [Entry]]
+    let fetchedAt: Double?
+}
+
 struct ScriptResult {
     let succeeded: Bool
     let output: String
@@ -54,18 +73,59 @@ enum ClaudeShareScript {
         let jsonLine = result.output.split(separator: "\n").last.map(String.init) ?? ""
         return Result { try JSONDecoder().decode(AccountsSummary.self, from: Data(jsonLine.utf8)) }
     }
+
+    /// Cached quotas; `refresh` fetches fresh numbers first (slow, network).
+    static func loadQuotas(refresh: Bool) -> QuotaSummary? {
+        let result = run(["quotas", "--json"] + (refresh ? ["--refresh"] : []))
+        guard result.succeeded, let jsonLine = result.output.split(separator: "\n").last else { return nil }
+        return try? JSONDecoder().decode(QuotaSummary.self, from: Data(jsonLine.utf8))
+    }
 }
 
 final class MenuController: NSObject, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private var isBusy = false
+    private var quotas: QuotaSummary?
+    private var quotaTimer: Timer?
+    private static let quotaRefreshSeconds: TimeInterval = 120
 
     override init() {
         super.init()
         statusItem.button?.image = NSImage(systemSymbolName: "person.2.circle", accessibilityDescription: "Claude Share")
+        statusItem.button?.imagePosition = .imageLeading
         menu.delegate = self
         statusItem.menu = menu
+        quotas = ClaudeShareScript.loadQuotas(refresh: false)
+        refreshQuotas()
+        quotaTimer = Timer.scheduledTimer(withTimeInterval: Self.quotaRefreshSeconds, repeats: true) { [weak self] _ in
+            self?.refreshQuotas()
+        }
+    }
+
+    private func refreshQuotas() {
+        DispatchQueue.global(qos: .utility).async {
+            let fresh = ClaudeShareScript.loadQuotas(refresh: true)
+            DispatchQueue.main.async {
+                if let fresh { self.quotas = fresh }
+                self.updateStatusTitle()
+            }
+        }
+    }
+
+    /// Shows the signed-in account's quota left next to the menu bar icon.
+    private func updateStatusTitle() {
+        guard case .success(let summary) = ClaudeShareScript.loadSummary(),
+              let activeUuid = summary.activeUuid,
+              let entry = quotas?.accounts[activeUuid]?.first(where: { $0.fiveHour != nil || $0.sevenDay != nil })
+        else {
+            statusItem.button?.title = ""
+            return
+        }
+        statusItem.button?.title = " " + [
+            entry.fiveHour.map { "5h \(Int($0.leftPct))%" },
+            entry.sevenDay.map { "7d \(Int($0.leftPct))%" },
+        ].compactMap { $0 }.joined(separator: " · ")
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -95,7 +155,14 @@ final class MenuController: NSObject, NSMenuDelegate {
             item.representedObject = account
             item.toolTip = account.uuid
             menu.addItem(item)
+            addQuotaLines(for: account.uuid)
         }
+        if let error = quotas?.error {
+            menu.addItem(disabledItem(error))
+        } else if let fetchedAt = quotas?.fetchedAt {
+            menu.addItem(disabledItem("Quotas updated \(lastSyncText(fetchedAt))"))
+        }
+        menu.addItem(actionItem("Refresh Quotas", #selector(refreshQuotasNow)))
         if summary.activeUuid == nil {
             menu.addItem(disabledItem("Signed out — sign in inside Claude"))
         }
@@ -117,7 +184,39 @@ final class MenuController: NSObject, NSMenuDelegate {
         menu.addItem(actionItem("Open Sync Log", #selector(openLog)))
     }
 
+    private func addQuotaLines(for accountUuid: String) {
+        guard let quotas, quotas.error == nil else { return }
+        guard let entries = quotas.accounts[accountUuid], !entries.isEmpty else {
+            menu.addItem(indentedItem("Quota unknown — add this account to claude-swap"))
+            return
+        }
+        for entry in entries {
+            let plan = entry.plan.map { " (\($0))" } ?? ""
+            menu.addItem(indentedItem("\(entry.organization)\(plan)"))
+            menu.addItem(indentedItem("5-hour: \(windowText(entry.fiveHour))   Weekly: \(windowText(entry.sevenDay))", level: 2))
+        }
+    }
+
+    private func windowText(_ window: QuotaSummary.Window?) -> String {
+        guard let window else { return "unknown" }
+        var text = "\(Int(window.leftPct.rounded()))% left"
+        if let resetsAt = window.resetsAt {
+            text += ", resets \(Self.resetFormatter.string(from: Date(timeIntervalSince1970: resetsAt)))"
+        }
+        return text
+    }
+
+    private static let resetFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "EEE HH:mm"
+        return formatter
+    }()
+
     // MARK: - Actions
+
+    @objc private func refreshQuotasNow() {
+        refreshQuotas()
+    }
 
     @objc private func switchAccount(_ sender: NSMenuItem) {
         guard let account = sender.representedObject as? AccountsSummary.Account, !account.active else { return }
@@ -214,6 +313,12 @@ final class MenuController: NSObject, NSMenuDelegate {
         alert.informativeText = message
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
+    }
+
+    private func indentedItem(_ title: String, level: Int = 1) -> NSMenuItem {
+        let item = disabledItem(title)
+        item.indentationLevel = level
+        return item
     }
 
     private func disabledItem(_ title: String) -> NSMenuItem {

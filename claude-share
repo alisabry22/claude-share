@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tarfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 DESKTOP_DIR = Path.home() / "Library/Application Support/Claude"
@@ -39,6 +40,8 @@ PROFILES_DIR = STATE_DIR / "profiles"
 LEGACY_SWAP_DESKTOP_DIR = Path.home() / ".claude-swap-backup/desktop"
 BACKUP_DIR = STATE_DIR / "backups"
 LOG_FILE = STATE_DIR / "sync.log"
+QUOTA_CACHE = STATE_DIR / "quotas.json"
+QUOTA_FETCH_TIMEOUT_SECONDS = 60
 AGENT_LABEL = "com.claude-share.sync"
 AGENT_PLIST = Path.home() / f"Library/LaunchAgents/{AGENT_LABEL}.plist"
 SESSION_GLOB = "local_*.json"
@@ -469,6 +472,92 @@ def command_add_account(_args):
     log("desktop app signed out locally; sign in with the new account and it will be saved automatically")
 
 
+# ---------------------------------------------------------------------------
+# Usage quotas
+#
+# Usage is read through claude-swap (`claude-swap list --json`), which already
+# holds a terminal login per account and fetches 5-hour / weekly usage itself.
+# Its accounts are keyed by organization; a desktop account is matched to them
+# through the org folders under claude-code-sessions/<account>/<org>.
+# ---------------------------------------------------------------------------
+
+def desktop_orgs_by_account():
+    if not SESSIONS_ROOT.is_dir():
+        return {}
+    return {
+        account.name: {org.name for org in account.iterdir() if org.is_dir()}
+        for account in SESSIONS_ROOT.iterdir() if account.is_dir() and not account.name.startswith(".")
+    }
+
+
+def usage_window(window):
+    if not isinstance(window, dict) or window.get("pct") is None:
+        return None
+    resets_at = window.get("resetsAt")
+    return {
+        "usedPct": window["pct"],
+        "leftPct": max(0.0, 100.0 - window["pct"]),
+        "resetsAt": datetime.fromisoformat(resets_at).timestamp() if resets_at else None,
+    }
+
+
+def fetch_quotas():
+    if shutil.which("claude-swap") is None:
+        return {"source": None, "error": "Install claude-swap and add your accounts to it to see quotas.", "accounts": {}}
+    result = subprocess.run(["claude-swap", "list", "--json"], capture_output=True, text=True,
+                            timeout=QUOTA_FETCH_TIMEOUT_SECONDS)
+    if result.returncode != 0:
+        return {"source": "claude-swap", "error": result.stderr.strip()[-300:] or "claude-swap failed", "accounts": {}}
+    swap_accounts = json.loads(result.stdout).get("accounts", [])
+
+    orgs_by_account = desktop_orgs_by_account()
+    quotas = {}
+    for swap_account in swap_accounts:
+        org_uuid = swap_account.get("organizationUuid")
+        usage = swap_account.get("usage") or {}
+        entry = {
+            "organization": swap_account.get("organizationName") or swap_account.get("alias") or "",
+            "plan": (swap_account.get("plan") or {}).get("label"),
+            "status": swap_account.get("usageStatus"),
+            "fiveHour": usage_window(usage.get("fiveHour")),
+            "sevenDay": usage_window(usage.get("sevenDay")),
+        }
+        for desktop_account, orgs in orgs_by_account.items():
+            if org_uuid in orgs:
+                quotas.setdefault(desktop_account, []).append(entry)
+    return {"source": "claude-swap", "error": None, "accounts": quotas}
+
+
+def command_quotas(args):
+    if args.refresh or not QUOTA_CACHE.exists():
+        quotas = fetch_quotas()
+        quotas["fetchedAt"] = time.time()
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        temp_path = QUOTA_CACHE.with_suffix(".tmp")
+        temp_path.write_text(json.dumps(quotas))
+        os.replace(temp_path, QUOTA_CACHE)
+    quotas = json.loads(QUOTA_CACHE.read_text())
+
+    if args.json:
+        print(json.dumps(quotas))
+        return
+    if quotas.get("error"):
+        print(quotas["error"])
+    for account_uuid in saved_profiles():
+        label = read_profile_meta(account_uuid).get("label", account_uuid)
+        print(label)
+        for entry in quotas["accounts"].get(account_uuid, []):
+            print(f"  {entry['organization']}: {format_window('5h', entry['fiveHour'])}, {format_window('week', entry['sevenDay'])}")
+        if account_uuid not in quotas["accounts"]:
+            print("  quota unknown (account not in claude-swap)")
+
+
+def format_window(name, window):
+    if window is None:
+        return f"{name} unknown"
+    return f"{name} {window['leftPct']:.0f}% left"
+
+
 def main():
     parser = argparse.ArgumentParser(prog="claude-share", description=__doc__.splitlines()[0])
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -509,6 +598,11 @@ def main():
     forget = subcommands.add_parser("forget", help="delete a saved login")
     forget.add_argument("account")
     forget.set_defaults(handler=command_forget)
+
+    quotas = subcommands.add_parser("quotas", help="5-hour and weekly quota left per account (via claude-swap)")
+    quotas.add_argument("--refresh", action="store_true", help="fetch now instead of using the cache")
+    quotas.add_argument("--json", action="store_true")
+    quotas.set_defaults(handler=command_quotas)
 
     args = parser.parse_args()
     args.handler(args)
